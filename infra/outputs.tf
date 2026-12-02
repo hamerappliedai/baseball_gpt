@@ -79,3 +79,8 @@ output "dns_records_site" {
 output "site_url" {
   value = "https://${var.domain_name}"
 }
+
+output "github_deploy_role_arn" {
+  description = "Role the GitHub Actions deploy assumes (.github/workflows/deploy.yml)"
+  value       = aws_iam_role.github_deploy.arn
+}

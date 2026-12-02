@@ -163,3 +163,11 @@ variable "monthly_budget_usd" {
   type        = number
   default     = 250
 }
+
+# --- step 5: continuous deployment ---
+
+variable "github_repo" {
+  description = "owner/name of the GitHub repository whose main branch may deploy"
+  type        = string
+  default     = "hamerappliedai/baseball_gpt"
+}
