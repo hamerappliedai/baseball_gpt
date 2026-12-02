@@ -1,6 +1,6 @@
 # Plan: deploy to AWS (milestone 6)
 
-Status: steps 1–4 done; the site is live. Decisions (2026-11-17, region changed 2026-11-20):
+Status: all five steps done; the site is live and deploys on merge to `main`. Decisions (2026-11-17, region changed 2026-11-20):
 
 - **Infrastructure as code:** Terraform.
 - **Region:** `us-east-2` (Ohio). The organization's region policy (an SCP on the
@@ -192,7 +192,25 @@ All of these are variables.
    and 100% of actual and 100% of forecast monthly spend. The alarm email and budget are
    in `terraform.tfvars`. No CloudFront alarm: the region policy blocks CloudWatch in
    us-east-1, and the load balancer alarms catch the same failures.
-5. **CI/CD:** the GitHub Actions deploy on merge to `main`.
+5. **CI/CD (done):**
+   - `.github/workflows/deploy.yml` runs on every push to `main` (and by hand from the
+     Actions tab). It builds both images for arm64 on GitHub's arm runners and pushes
+     them tagged with the commit and `latest`, runs `migrate` as an ops task, starts a
+     new app deployment and waits for it, then checks `/api/health` on the live site.
+     A deployment whose tasks fail their health checks is rolled back by the circuit
+     breaker and fails the job.
+   - `.github/workflows/ci.yml` builds both images on every pull request, with no AWS
+     access, so it's safe for pull requests from forks.
+   - `infra/cicd.tf` adds GitHub's OIDC provider and the `baseball-gpt-github-deploy`
+     role. Only runs on this repo's `main` branch can assume it, and it can only push to
+     the two ECR repositories, run the ops task and roll the app service.
+   - The task definitions keep using `latest`. ECS pins each deployment to the image
+     digest it resolved, so rollbacks return to the previous image and Terraform never
+     sees drift.
+   - One repository secret, `AWS_ACCOUNT_ID`, kept secret only so GitHub masks the
+     account ID in the public logs.
+   - `make aws-push` and `make aws-task` still work for manual deploys and data jobs
+     such as `refresh-data`.
 
 ## Running Terraform
 

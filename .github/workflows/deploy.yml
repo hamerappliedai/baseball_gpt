@@ -1,0 +1,130 @@
+# Deploy to AWS on every push to main (i.e. every merged PR), or by hand from
+# the Actions tab. Signs in with GitHub's OIDC token, so no AWS keys are stored
+# here; the role (infra/cicd.tf) accepts only runs on this repo's main branch.
+#
+#   1. build the app and ops images for arm64 and push them to ECR
+#      (tagged with the commit and `latest`, which the task definitions use);
+#   2. run `migrate` as a one-off ops task (deploy/ops.sh);
+#   3. start a new deployment of the app service and wait for it to finish;
+#      the circuit breaker rolls back to the previous image if the new tasks
+#      fail their health checks, and this job then fails;
+#   4. check the live site's health endpoint.
+#
+# Needs one repository secret, AWS_ACCOUNT_ID. It's a secret only so GitHub
+# masks the account ID in this public repo's logs.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # the OIDC token for AWS
+
+concurrency:
+  group: deploy # one deploy at a time; a newer merge waits, it doesn't cancel
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  NAME: baseball-gpt
+  SITE_URL: https://baseballgpt.hamerappliedai.com
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04-arm # native arm64 builds for Graviton tasks
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/baseball-gpt-github-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push the app image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/app.Dockerfile
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.NAME }}/app:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.NAME }}/app:latest
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
+
+      - name: Build and push the ops image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/ops.Dockerfile
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.NAME }}/ops:${{ github.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.NAME }}/ops:latest
+          cache-from: type=gha,scope=ops
+          cache-to: type=gha,mode=max,scope=ops
+
+      - name: Run database migrations
+        run: |
+          set -eu
+          subnets=$(aws ec2 describe-subnets --filters "Name=tag:Name,Values=$NAME-private-*" \
+            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          sg=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=$NAME-ops" \
+            --query 'SecurityGroups[0].GroupId' --output text)
+          task_arn=$(aws ecs run-task --cluster "$NAME" --task-definition "$NAME-ops" --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$subnets],securityGroups=[$sg],assignPublicIp=DISABLED}" \
+            --overrides '{"containerOverrides":[{"name":"ops","command":["migrate"]}]}' \
+            --query 'tasks[0].taskArn' --output text)
+          echo "migrate task: ${task_arn##*/}"
+          aws ecs wait tasks-stopped --cluster "$NAME" --tasks "$task_arn"
+          aws logs get-log-events --log-group-name "/ecs/$NAME/ops" --log-stream-name "ops/ops/${task_arn##*/}" \
+            --start-from-head --query 'events[].message' --output text | tr '\t' '\n' || true
+          code=$(aws ecs describe-tasks --cluster "$NAME" --tasks "$task_arn" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          echo "exit code: $code"
+          [ "$code" = "0" ]
+
+      - name: Deploy the app service
+        run: |
+          set -eu
+          deployment=$(aws ecs update-service --cluster "$NAME" --service app --force-new-deployment \
+            --query "service.deployments[?status=='PRIMARY'].id | [0]" --output text)
+          echo "deployment: $deployment"
+          # Wait for the rollout to finish (or fail and roll back). The waiter
+          # gives up after 10 minutes; keep waiting up to 30.
+          for _ in 1 2 3; do
+            state=$(aws ecs describe-services --cluster "$NAME" --services app \
+              --query "services[0].deployments[?id=='$deployment'].rolloutState | [0]" --output text)
+            echo "rollout: $state"
+            [ "$state" = "IN_PROGRESS" ] || break
+            aws ecs wait services-stable --cluster "$NAME" --services app || true
+          done
+          state=$(aws ecs describe-services --cluster "$NAME" --services app \
+            --query "services[0].deployments[?id=='$deployment'].rolloutState | [0]" --output text)
+          if [ "$state" != "COMPLETED" ]; then
+            echo "::error::deployment $deployment ended as $state (the circuit breaker rolls back failed deployments)"
+            aws ecs describe-services --cluster "$NAME" --services app \
+              --query 'services[0].events[:10].[createdAt,message]' --output text
+            exit 1
+          fi
+
+      - name: Check the live site
+        run: |
+          set -eu
+          curl -fsS --retry 5 --retry-delay 10 --retry-all-errors "$SITE_URL/api/health"
+          echo
