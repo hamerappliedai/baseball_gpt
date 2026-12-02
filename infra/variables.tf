@@ -171,3 +171,9 @@ variable "github_repo" {
   type        = string
   default     = "hamerappliedai/baseball_gpt"
 }
+
+variable "github_oidc_subject" {
+  description = "Subject prefix in the repo's GitHub OIDC tokens (immutable format: owner@id/repo@id). See: gh api repos/OWNER/REPO/actions/oidc/customization/sub"
+  type        = string
+  default     = "repo:hamerappliedai@352535152/baseball_gpt@1451690248"
+}

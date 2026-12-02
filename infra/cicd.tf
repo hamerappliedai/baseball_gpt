@@ -4,6 +4,8 @@
 # directly, so no AWS keys are stored in GitHub. The role can be assumed only by
 # workflow runs on this repo's main branch: pull requests (including ones from
 # forks, since the repo is public) get a different token subject and are refused.
+# The repo uses GitHub's immutable subject format, which names the owner and
+# repo by ID too, so a renamed or re-created repo with the same name can't match.
 #
 # The deploy pushes new images under the mutable `latest` tag the task
 # definitions use, then starts a new ECS deployment. ECS pins each deployment to
@@ -30,7 +32,7 @@ data "aws_iam_policy_document" "github_assume" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/main"]
+      values   = ["${var.github_oidc_subject}:ref:refs/heads/main"]
     }
   }
 }
