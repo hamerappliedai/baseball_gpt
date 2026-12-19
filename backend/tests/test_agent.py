@@ -181,6 +181,39 @@ async def test_truncated_tool_input_is_not_run(queries):
     assert "cut off" in events[-2]["message"]
 
 
+async def test_tool_stop_without_a_runnable_call_is_retried(queries, caplog):
+    # Production: a follow-up stopped for a tool, but the only tool_use sat before
+    # a fallback boundary, so nothing was left to run and the answer came back empty.
+    empty = reply(NS(type="thinking"), tool_use("a", "SELECT 1"), NS(type="fallback"), stop_reason="tool_use")
+    client = FakeClient(
+        empty,
+        reply(tool_use("b", "SELECT hr FROM batting_careers")),
+        reply(text("Babe Ruth hit **714** home runs.")),
+    )
+    events = await collect(client)
+
+    assert queries == ["SELECT hr FROM batting_careers"]
+    assert [e["type"] for e in events][-1] == "done" and not any(e["type"] == "error" for e in events)
+    assert client.requests[0]["messages"] == client.requests[1]["messages"]  # same request again
+    assert "no runnable tool call" in caplog.text and "'fallback'" in caplog.text
+
+
+async def test_tool_stop_without_a_runnable_call_gives_up_with_an_error(queries):
+    empty = lambda: reply(NS(type="thinking"), stop_reason="tool_use")  # noqa: E731
+    client = FakeClient(*[empty() for _ in range(agent.MAX_EMPTY_TOOL_RETRIES + 1)])
+    events = await collect(client)
+
+    assert queries == []
+    assert events[-2]["type"] == "error" and "before running its query" in events[-2]["message"]
+    assert events[-1] == {"type": "done", "stop_reason": "tool_use"}
+
+
+async def test_turn_without_any_text_reports_an_error(queries):
+    client = FakeClient(reply(NS(type="thinking"), stop_reason="end_turn"))
+    events = await collect(client)
+    assert [e["type"] for e in events] == ["error", "done"]
+
+
 def test_history_drops_pre_fallback_thinking_and_tool_use():
     content = [NS(type="thinking"), NS(type="text"), NS(type="tool_use"),
                NS(type="fallback"), NS(type="thinking"), NS(type="tool_use")]

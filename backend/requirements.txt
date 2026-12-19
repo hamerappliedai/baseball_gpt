@@ -1,4 +1,4 @@
-anthropic>=2.6.0
+anthropic>=2.16.0,<3  # production images resolve the newest 2.x; keep local in step
 fastapi
 uvicorn[standard]
 python-dotenv
