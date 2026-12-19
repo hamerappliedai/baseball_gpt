@@ -98,6 +98,9 @@ async function ask(text = question.value.trim()) {
       },
       controller.signal,
     )
+    // The stream ended without an answer or an error (e.g. cut off on the way):
+    // say so rather than leave an empty bubble.
+    if (!reply.content && !reply.error) reply.error = 'No answer came back. Try asking again.'
   } catch (err) {
     if (err.status === 401) signedOut() // session expired: show the sign-in prompt
     if (err.name !== 'AbortError') reply.error = err.message

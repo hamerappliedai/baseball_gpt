@@ -33,6 +33,8 @@ EFFORT = os.environ.get("CLAUDE_EFFORT", "medium")  # low | medium | high | xhig
 MAX_TOOL_ROUNDS = int(os.environ.get("MAX_TOOL_ROUNDS", "8"))
 # Retries when a streamed tool input is unparseable JSON (rare).
 MAX_JSON_RETRIES = 2
+# Retries when a reply stops to use a tool but carries no runnable tool call.
+MAX_EMPTY_TOOL_RETRIES = 1
 
 SQL_TOOL: dict[str, Any] = {
     "name": "run_sql",
@@ -133,6 +135,20 @@ def _content_for_history(content: list[Any]) -> list[Any]:
     return [b for i, b in enumerate(content) if i >= boundary or b.type not in drop]
 
 
+def _log_empty_tool_turn(final: Any, kept: list[Any]) -> None:
+    """Log the shape (never the text) of a reply that stopped for a tool call it doesn't contain."""
+    fallbacks = [b.model_dump(exclude_none=True) if hasattr(b, "model_dump") else repr(b)
+                 for b in final.content if b.type == "fallback"]
+    usage = getattr(final, "usage", None)
+    iterations = [getattr(i, "type", "?") for i in (getattr(usage, "iterations", None) or [])]
+    log.warning(
+        "stop_reason=tool_use with no runnable tool call: model=%s blocks=%s kept=%s fallbacks=%s "
+        "iterations=%s stop_details=%s",
+        getattr(final, "model", None), [b.type for b in final.content], [b.type for b in kept],
+        fallbacks, iterations, getattr(final, "stop_details", None),
+    )
+
+
 async def _system_blocks() -> list[dict[str, Any]]:
     # One stable block, cached: instructions + schema never change within a process.
     return [{"type": "text", "text": INSTRUCTIONS + await schema_prompt(),
@@ -162,6 +178,7 @@ async def run_turn(client: anthropic.AsyncAnthropic, messages: list[dict[str, An
     system = await _system_blocks()
     rounds = 0
     json_retries = 0
+    empty_tool_retries = 0
     wrote_text = False
 
     while True:
@@ -218,8 +235,24 @@ async def run_turn(client: anthropic.AsyncAnthropic, messages: list[dict[str, An
         content = _content_for_history(final.content)
         tool_uses = [b for b in content if b.type == "tool_use"]
         if not tool_uses:
+            if final.stop_reason == "tool_use":
+                # Claude stopped to run a query, but no runnable call is left
+                # (seen in production on follow-up questions). Ending here would
+                # leave the user with an empty answer, so record what the reply
+                # held and ask again; the history is unchanged, so it's the same request.
+                _log_empty_tool_turn(final, content)
+                empty_tool_retries += 1
+                if empty_tool_retries <= MAX_EMPTY_TOOL_RETRIES:
+                    continue
+                yield {"type": "error", "message": "Claude stopped before running its query. Try asking again."}
+                yield {"type": "done", "stop_reason": final.stop_reason}
+                return
             if final.stop_reason == "max_tokens":
                 yield {"type": "error", "message": "Reply was cut off (max_tokens reached)."}
+            elif not wrote_text:
+                log.warning("turn ended without text: stop_reason=%s blocks=%s",
+                            final.stop_reason, [b.type for b in final.content])
+                yield {"type": "error", "message": "Claude ended without an answer. Try asking again."}
             yield {"type": "done", "stop_reason": final.stop_reason}
             return
         if final.stop_reason == "max_tokens":
